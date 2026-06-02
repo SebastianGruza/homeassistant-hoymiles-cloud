@@ -61,6 +61,15 @@ DEFAULT_MODE_SETTINGS: dict[int, dict[str, Any]] = {
     BATTERY_MODE_TIME_OF_USE: {"reserve_soc": 10},
 }
 
+# Real-time indicator categories exposed by select_real_indicators_data.
+# The upstream client only ever requested type 4 (PV); these add the grid,
+# load and inverter telemetry the same endpoint returns for other `type` ids.
+INDICATOR_CATEGORY_TYPES = {
+    "load": 1,
+    "grid": 2,
+    "inverter": 6,
+}
+
 BATTERY_SETTINGS_ACTION_ID = 1013
 BATTERY_SETTINGS_STATUS_RUNNING = 2
 BATTERY_SETTINGS_STATUS_SUCCESS = 0
@@ -867,6 +876,53 @@ class HoymilesAPI:
         except Exception as e:
             _LOGGER.error("Error getting PV indicators data: %s", e)
             raise
+
+    async def get_indicators(self, station_id: str, indicator_type: int) -> Dict[str, Any]:
+        """Get a single real-time indicator category for a station.
+
+        Uses the same endpoint as :meth:`get_pv_indicators` but with an
+        arbitrary ``type`` so grid (2), load (1) and inverter (6) telemetry can
+        be retrieved. Returns an empty dict when the category is unavailable for
+        the account instead of raising, so one missing category does not break
+        the others.
+        """
+        if not self._token or self.is_token_expired():
+            await self.authenticate()
+
+        data = {"sid": int(station_id), "type": indicator_type}
+        try:
+            async with self._session.post(
+                API_PV_INDICATORS_URL, headers=self._auth_headers(), json=data
+            ) as response:
+                resp = await response.json()
+        except Exception as e:
+            _LOGGER.error("Error getting indicators type %s: %s", indicator_type, e)
+            return {}
+
+        if resp.get("status") == "0" and resp.get("message") == "success":
+            return resp.get("data", {})
+
+        _LOGGER.debug(
+            "Indicators type %s unavailable: %s - %s",
+            indicator_type,
+            resp.get("status"),
+            resp.get("message"),
+        )
+        return {}
+
+    async def get_extra_indicators(self, station_id: str) -> Dict[str, Dict[str, Any]]:
+        """Return grid/load/inverter indicator payloads keyed by category.
+
+        Only categories that actually return a non-empty ``list`` are included,
+        so the sensor platform can create entities purely from what the account
+        exposes.
+        """
+        result: Dict[str, Dict[str, Any]] = {}
+        for category, indicator_type in INDICATOR_CATEGORY_TYPES.items():
+            payload = await self.get_indicators(station_id, indicator_type)
+            if isinstance(payload, dict) and payload.get("list"):
+                result[category] = payload
+        return result
 
     async def get_battery_settings(self, station_id: str) -> Dict[str, Any]:
         """Get battery settings for a station."""

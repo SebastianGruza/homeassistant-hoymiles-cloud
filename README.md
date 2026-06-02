@@ -2,6 +2,20 @@
 
 This custom integration for Home Assistant allows you to monitor and control your Hoymiles solar inverter system through the Hoymiles Cloud API.
 
+> **Fork additions (v0.6.0).** Upstream only requested the PV indicator category
+> (`select_real_indicators_data` with `type=4`). This fork also pulls the
+> **grid (`type=2`)**, **load (`type=1`)** and **inverter (`type=6`)**
+> categories the same endpoint exposes and turns every metric into a sensor,
+> adding grid/load/inverter phase **voltages and currents**, **grid and load
+> frequency**, **inverter internal temperature**, **DC bus voltage**, and
+> **battery DC voltage/current/power** — none of which were previously
+> available. It also adds lifetime energy counters present in the real-time
+> payload but never mapped: **battery charge/discharge total**
+> (`e2b_total`/`efb_total`), **grid import/export total** (`efg_total`/`e2g_total`)
+> and **self-consumption today** (`self_eq`). Indicator units come straight from
+> the API and are mapped onto Home Assistant device classes automatically;
+> unitless metrics (power factor, state codes) are surfaced as diagnostics.
+
 ## Features
 
 - **Data Monitoring:**

@@ -18,8 +18,11 @@ from homeassistant.const import (
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
+    UnitOfFrequency,
     UnitOfMass,
     UnitOfPower,
+    UnitOfReactivePower,
+    UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
@@ -106,6 +109,58 @@ def is_battery_charging(station_data: dict[str, Any]) -> bool | None:
 def has_pv_indicator(station_data: dict[str, Any], key: str) -> bool:
     """Return whether a PV indicator key is present."""
     return get_pv_indicator_value(station_data.get("pv_indicators", {}), key) is not None
+
+
+INDICATOR_CATEGORY_LABELS = {
+    "load": "Load",
+    "grid": "Grid",
+    "inverter": "Inverter",
+}
+
+
+def _get_indicator_value(
+    extra_indicators: dict[str, Any] | None,
+    category: str,
+    key: str,
+) -> Any:
+    """Return a real-time indicator value by category and key."""
+    for item in (extra_indicators or {}).get(category, {}).get("list", []):
+        if item.get("key") == key:
+            return item.get("val")
+    return None
+
+
+def _infer_indicator_meta(
+    unit: str | None,
+) -> tuple[str | None, SensorDeviceClass | None, SensorStateClass | None]:
+    """Infer (unit, device_class, state_class) from an API indicator unit.
+
+    The Hoymiles indicator payload already carries a human unit per metric, so
+    electrical quantities map straight onto Home Assistant device classes.
+    Unitless metrics (power factor, state codes) get no device class and are
+    surfaced as diagnostics by the caller.
+    """
+    if unit in (None, "", "None"):
+        return None, None, None
+
+    normalized = unit.strip()
+    mapping: dict[str, tuple[str, SensorDeviceClass]] = {
+        "V": (UnitOfElectricPotential.VOLT, SensorDeviceClass.VOLTAGE),
+        "A": (UnitOfElectricCurrent.AMPERE, SensorDeviceClass.CURRENT),
+        "W": (UnitOfPower.WATT, SensorDeviceClass.POWER),
+        "Hz": (UnitOfFrequency.HERTZ, SensorDeviceClass.FREQUENCY),
+        "Var": (UnitOfReactivePower.VOLT_AMPERE_REACTIVE, SensorDeviceClass.REACTIVE_POWER),
+        "var": (UnitOfReactivePower.VOLT_AMPERE_REACTIVE, SensorDeviceClass.REACTIVE_POWER),
+        "%": (PERCENTAGE, None),
+    }
+    if normalized in mapping:
+        ha_unit, device_class = mapping[normalized]
+        return ha_unit, device_class, SensorStateClass.MEASUREMENT
+    if normalized in ("℃", "°C", "C", "degC"):
+        return UnitOfTemperature.CELSIUS, SensorDeviceClass.TEMPERATURE, SensorStateClass.MEASUREMENT
+
+    # Unknown but present unit: keep it as a plain measurement label.
+    return normalized, None, SensorStateClass.MEASUREMENT
 
 
 def has_battery_telemetry(station_data: dict[str, Any]) -> bool:
@@ -313,6 +368,58 @@ SENSORS = [
         ),
     ),
     HoymilesSensorDescription(
+        key="battery_charge_total",
+        name="Battery Charge Energy Total",
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value_fn=lambda data: safe_int_convert(
+            data.get("real_time_data", {}).get("reflux_station_data", {}).get("e2b_total")
+        ),
+        available_fn=has_battery_telemetry,
+    ),
+    HoymilesSensorDescription(
+        key="battery_discharge_total",
+        name="Battery Discharge Energy Total",
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value_fn=lambda data: safe_int_convert(
+            data.get("real_time_data", {}).get("reflux_station_data", {}).get("efb_total")
+        ),
+        available_fn=has_battery_telemetry,
+    ),
+    HoymilesSensorDescription(
+        key="grid_export_energy_total",
+        name="Grid Export Energy Total",
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value_fn=lambda data: safe_int_convert(
+            data.get("real_time_data", {}).get("reflux_station_data", {}).get("e2g_total")
+        ),
+    ),
+    HoymilesSensorDescription(
+        key="grid_import_energy_total",
+        name="Grid Import Energy Total",
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value_fn=lambda data: safe_int_convert(
+            data.get("real_time_data", {}).get("reflux_station_data", {}).get("efg_total")
+        ),
+    ),
+    HoymilesSensorDescription(
+        key="self_consumption_energy_today",
+        name="Self-Consumption Energy Today",
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        value_fn=lambda data: safe_int_convert(
+            data.get("real_time_data", {}).get("reflux_station_data", {}).get("self_eq")
+        ),
+    ),
+    HoymilesSensorDescription(
         key="reported_inverter_count",
         name="Reported Inverter Count",
         entity_category=EntityCategory.DIAGNOSTIC,
@@ -423,6 +530,20 @@ async def async_setup_entry(
                     ),
                 ]
             )
+
+        for category, payload in station_data.get("extra_indicators", {}).items():
+            for indicator in payload.get("list", []):
+                if indicator.get("key") is None:
+                    continue
+                entities.append(
+                    HoymilesIndicatorSensor(
+                        coordinator=coordinator,
+                        station_id=station_id,
+                        station_name=station_name,
+                        category=category,
+                        indicator=indicator,
+                    )
+                )
 
     async_add_entities(entities)
 
@@ -577,6 +698,66 @@ class HoymilesPVChannelSensor(HoymilesBaseSensor):
         return self.coordinator.last_update_success and has_pv_indicator(
             self._get_station_data(),
             self._indicator_key,
+        )
+
+
+class HoymilesIndicatorSensor(HoymilesBaseSensor):
+    """Dynamic sensor for a real-time grid/load/inverter indicator.
+
+    Built directly from the indicator payload returned by the account: name and
+    unit come from the API, and the Home Assistant device class / state class
+    are inferred from the unit. Metrics without an electrical unit (power
+    factor, state codes) are exposed as diagnostics.
+    """
+
+    def __init__(
+        self,
+        coordinator: DataUpdateCoordinator,
+        station_id: str,
+        station_name: str,
+        category: str,
+        indicator: dict[str, Any],
+    ) -> None:
+        """Initialize the indicator sensor from its API description."""
+        super().__init__(coordinator, station_id, station_name)
+        self._category = category
+        self._key = indicator.get("key")
+        label = INDICATOR_CATEGORY_LABELS.get(category, category.title())
+        indicator_name = indicator.get("name") or self._key
+        unit, device_class, state_class = _infer_indicator_meta(indicator.get("unit"))
+
+        self._attr_unique_id = f"{DOMAIN}_{station_id}_ind_{category}_{self._key}"
+        self._attr_name = f"{station_name} {label} {indicator_name}"
+        if unit is not None:
+            self._attr_native_unit_of_measurement = unit
+        if device_class is not None:
+            self._attr_device_class = device_class
+        if state_class is not None:
+            self._attr_state_class = state_class
+        if device_class is None:
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the current indicator value."""
+        return safe_float_convert(
+            _get_indicator_value(
+                self._get_station_data().get("extra_indicators", {}),
+                self._category,
+                self._key,
+            )
+        )
+
+    @property
+    def available(self) -> bool:
+        """Return whether this indicator is present in the latest payload."""
+        return self.coordinator.last_update_success and (
+            _get_indicator_value(
+                self._get_station_data().get("extra_indicators", {}),
+                self._category,
+                self._key,
+            )
+            is not None
         )
 
 

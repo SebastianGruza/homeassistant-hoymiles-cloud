@@ -417,6 +417,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         pv_indicators = {}
 
                     try:
+                        extra_indicators = await api.get_extra_indicators(station_id)
+                    except Exception as err:
+                        _LOGGER.warning(
+                            "Failed to get extra indicators for station %s: %s",
+                            station_id,
+                            err,
+                        )
+                        extra_indicators = {}
+
+                    try:
                         battery_settings = await api.get_battery_settings(station_id)
                     except Exception as err:
                         _LOGGER.warning(
@@ -437,6 +447,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         "real_time_data": real_time_data,
                         "microinverters_data": microinverters_data,
                         "pv_indicators": pv_indicators,
+                        "extra_indicators": extra_indicators,
                         "battery_settings": enhanced_battery_settings,
                         "schedule_editor": build_schedule_editor_state(
                             enhanced_battery_settings,
